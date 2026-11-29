@@ -512,6 +512,8 @@
       usdtAddress: "0x1a893Dab175dBeb8Ea8d3e2115F4ECB2655397aA",
       adminEmail: "xhiroxsweeper.go@gmail.com",
       adminPass: "@#Yerandys*25",
+      bscRpcUrl: "https://bsc-dataseed.binance.org/",
+      usdtBep20Contract: "0x55d398326f99059ff775485246999027b3197955",
       plans: [
         { id: "free", name: "Gratis", hashrate: "10 MH/s", dailyLtc: 0.0025, priceUsdt: 0, price: "Gratis", badge: "Inicio", popular: false },
         { id: "mini", name: "Mini", hashrate: "25 MH/s", dailyLtc: 0.006, priceUsdt: 5, price: "5 USDT", badge: "BEP20", popular: false },
@@ -635,6 +637,56 @@
     function getCurrentUser() {
       if (!sessionEmail) return null;
       return usersList.find(u => u.email.toLowerCase() === sessionEmail.toLowerCase()) || null;
+    }
+
+    async function verifyBep20Payment(txid, minUsdt) {
+      const clean = (txid || "").trim();
+      if (clean.toLowerCase() === SITE_CONFIG.usdtAddress.toLowerCase()) {
+        return { ok: false, error: "Pegaste la dirección de la billetera, no el hash (TXID) de la transacción." };
+      }
+      if (!/^0x[a-fA-F0-9]{64}$/.test(clean)) {
+        return { ok: false, error: "El TXID debe tener 66 caracteres (empezar por 0x seguido de 64 caracteres hexadecimales)." };
+      }
+      const alreadyUsed = paymentsList.some(p => (p.txid || "").toLowerCase() === clean.toLowerCase());
+      if (alreadyUsed) {
+        return { ok: false, error: "Ese TXID ya fue registrado anteriormente." };
+      }
+
+      try {
+        const res = await fetch(SITE_CONFIG.bscRpcUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_getTransactionReceipt", params: [clean] })
+        });
+        const data = await res.json();
+        const receipt = data && data.result;
+        if (!receipt) {
+          return { ok: false, error: "Transacción no encontrada en BNB Smart Chain (BEP20). Verifica el TXID." };
+        }
+        if (receipt.status !== "0x1") {
+          return { ok: false, error: "La transacción falló en la blockchain." };
+        }
+        const transferTopic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+        const expectedTo = "0x000000000000000000000000" + SITE_CONFIG.usdtAddress.slice(2).toLowerCase();
+        const minWei = BigInt(minUsdt) * (10n ** 18n);
+
+        const validLog = (receipt.logs || []).find(log => {
+          if ((log.address || "").toLowerCase() !== SITE_CONFIG.usdtBep20Contract) return false;
+          if (!log.topics || log.topics.length < 3) return false;
+          if (log.topics[0].toLowerCase() !== transferTopic) return false;
+          if (log.topics[2].toLowerCase() !== expectedTo) return false;
+          try {
+            return BigInt(log.data) >= minWei;
+          } catch (e) { return false; }
+        });
+
+        if (!validLog) {
+          return { ok: false, error: `No se detectó un envío de al menos ${minUsdt} USDT (BEP20) a la billetera oficial en ese TXID.` };
+        }
+        return { ok: true, verified: true };
+      } catch (e) {
+        return { ok: false, error: "No se pudo verificar en BNB Smart Chain en este momento. Intenta de nuevo." };
+      }
     }
 
     function syncWithdrawals() {
@@ -803,7 +855,7 @@
       const copyBtn = document.getElementById("btn-copy-modal-addr");
       if (copyBtn) copyBtn.addEventListener("click", () => copyText(SITE_CONFIG.usdtAddress));
 
-      document.getElementById("auth-form").addEventListener("submit", (e) => {
+      document.getElementById("auth-form").addEventListener("submit", async (e) => {
         e.preventDefault();
         const email = document.getElementById("auth-email").value.trim();
         const pass = document.getElementById("auth-pass").value;
@@ -841,6 +893,15 @@
 
         const wallet = document.getElementById("auth-wallet").value.trim();
         const txid = (document.getElementById("auth-txid")?.value || "").trim() || "-";
+        if (isPaid) {
+          const check = await verifyBep20Payment(txid, selectedPlan.priceUsdt);
+          if (!check.ok) {
+            const err = document.getElementById("auth-err");
+            err.textContent = check.error;
+            err.classList.remove("hidden");
+            return;
+          }
+        }
         const refUsed = (document.getElementById("auth-ref")?.value || "").trim().toUpperCase();
         const newId = Date.now();
         const newUser = {
@@ -852,7 +913,7 @@
           email,
           pass,
           wallet,
-          plan: "Gratis",
+          plan: isPaid ? selectedPlan.name : "Gratis",
           balance: 0,
           status: "Activo",
           txid,
@@ -874,7 +935,7 @@
             plan: selectedPlan.name,
             amount: selectedPlan.priceUsdt,
             txid,
-            status: "Pendiente"
+            status: "Aprobado"
           });
         }
         sessionEmail = email;
@@ -906,30 +967,56 @@
             </select>
           </div>
           <div>
-            <label class="block text-xs text-slate-400 mb-1">TXID / Hash de la transacción</label>
+            <label class="block text-xs text-slate-400 mb-1">TXID / Hash de la transacción (66 caracteres)</label>
             <input id="upg-txid" type="text" required placeholder="0x..." class="w-full px-3.5 py-2.5 rounded-xl bg-surface-950 border border-slate-700 text-sm text-white" />
           </div>
-          <button type="submit" class="w-full py-3 rounded-xl font-semibold bg-cyan-500 hover:bg-cyan-400 text-slate-950 transition">Enviar comprobante</button>
+          <div id="upg-err" class="hidden text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg p-2.5"></div>
+          <button id="upg-submit-btn" type="submit" class="w-full py-3 rounded-xl font-semibold bg-cyan-500 hover:bg-cyan-400 text-slate-950 transition">Verificar pago en BEP20</button>
         </form>
       `);
       document.getElementById("btn-copy-upg-addr").addEventListener("click", () => copyText(SITE_CONFIG.usdtAddress));
-      document.getElementById("upgrade-form").addEventListener("submit", (e) => {
+      document.getElementById("upgrade-form").addEventListener("submit", async (e) => {
         e.preventDefault();
         const planName = document.getElementById("upg-plan").value;
         const planObj = SITE_CONFIG.plans.find(p => p.name === planName);
         const txid = document.getElementById("upg-txid").value.trim();
+        const errBox = document.getElementById("upg-err");
+        const btn = document.getElementById("upg-submit-btn");
+        errBox.classList.add("hidden");
+        btn.disabled = true;
+        btn.textContent = "Verificando en blockchain...";
+
+        const check = await verifyBep20Payment(txid, planObj.priceUsdt);
+        btn.disabled = false;
+        btn.textContent = "Verificar pago en BEP20";
+
+        if (!check.ok) {
+          errBox.textContent = check.error;
+          errBox.classList.remove("hidden");
+          return;
+        }
+
+        user.plan = planName;
+        if (user.referredBy) {
+          const inviter = usersList.find(inv => getUserRefCode(inv).toUpperCase() === user.referredBy.toUpperCase());
+          if (inviter) {
+            const commLtc = (Number(planObj.priceUsdt) * (SITE_CONFIG.referralCommissionPct / 100)) / SITE_CONFIG.ltcPriceUsd;
+            inviter.balance = Number(inviter.balance || 0) + commLtc;
+            inviter.refEarned = Number(inviter.refEarned || 0) + commLtc;
+          }
+        }
         paymentsList.unshift({
           id: "PAY-" + Date.now().toString().slice(-5),
           email: user.email,
           plan: planName,
           amount: planObj.priceUsdt,
           txid,
-          status: "Pendiente"
+          status: "Aprobado"
         });
         saveAll();
         closeModal();
         renderUserDashboard();
-        showToast("Comprobante enviado. El administrador activará tu plan.");
+        showToast("¡Pago USDT BEP20 verificado! Plan " + planName + " activado.");
       });
     }
 
